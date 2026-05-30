@@ -1,26 +1,46 @@
 'use server'
 
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 
+import { ACTIVE_WORKSPACE_COOKIE, FALLBACK_WORKSPACE_SLUG, clearActiveWorkspaceCookie, setActiveWorkspaceCookie } from "@/lib/auth";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { createSupabaseActionClient } from "@/lib/supabase/server";
 import { authSchema, type AuthFormState } from "@/lib/validators/auth";
 
+function getPreferredWorkspaceSlugs() {
+  return Array.from(
+    new Set(
+      [process.env.NEXT_PUBLIC_DEFAULT_WORKSPACE_SLUG, FALLBACK_WORKSPACE_SLUG]
+        .map((value) => value?.trim())
+        .filter((value): value is string => Boolean(value)),
+    ),
+  );
+}
+
 async function ensureDefaultWorkspaceMembership(userId: string) {
-  const workspaceSlug = process.env.NEXT_PUBLIC_DEFAULT_WORKSPACE_SLUG;
-  if (!workspaceSlug) {
+  const preferredWorkspaceSlugs = getPreferredWorkspaceSlugs();
+  if (preferredWorkspaceSlugs.length === 0) {
     return false;
   }
 
   const admin = createSupabaseAdminClient();
-  const { data: workspace, error: workspaceError } = await admin
+  const { data: workspaces, error: workspaceError } = await admin
     .from("workspaces")
-    .select("id")
-    .eq("slug", workspaceSlug)
-    .maybeSingle();
+    .select("id, slug")
+    .in("slug", preferredWorkspaceSlugs);
 
-  if (workspaceError || !workspace) {
+  if (workspaceError || !workspaces?.length) {
     console.error("Workspace bootstrap lookup error:", workspaceError);
+    return false;
+  }
+
+  const workspace =
+    preferredWorkspaceSlugs
+      .map((slug) => workspaces.find((entry) => entry.slug === slug))
+      .find((entry) => Boolean(entry)) ?? null;
+
+  if (!workspace) {
     return false;
   }
 
@@ -63,6 +83,54 @@ async function ensureDefaultWorkspaceMembership(userId: string) {
   }
 
   return true;
+}
+
+async function syncActiveWorkspaceCookieForUser(userId: string) {
+  const admin = createSupabaseAdminClient();
+  const preferredWorkspaceSlugs = getPreferredWorkspaceSlugs();
+
+  const { data: membershipRows, error: membershipError } = await admin
+    .from("workspace_members")
+    .select("workspace_id")
+    .eq("user_id", userId);
+
+  if (membershipError || !membershipRows?.length) {
+    if (membershipError) {
+      console.error("Workspace cookie membership lookup error:", membershipError);
+    }
+    await clearActiveWorkspaceCookie();
+    return;
+  }
+
+  const workspaceIds = membershipRows.map((entry) => entry.workspace_id);
+  const { data: workspaceRows, error: workspaceError } = await admin
+    .from("workspaces")
+    .select("id, slug")
+    .in("id", workspaceIds);
+
+  if (workspaceError || !workspaceRows?.length) {
+    if (workspaceError) {
+      console.error("Workspace cookie workspace lookup error:", workspaceError);
+    }
+    await clearActiveWorkspaceCookie();
+    return;
+  }
+
+  const cookieStore = await cookies();
+  const currentWorkspaceSlug = cookieStore.get(ACTIVE_WORKSPACE_COOKIE)?.value?.trim();
+  const activeWorkspace =
+    workspaceRows.find((workspace) => workspace.slug === currentWorkspaceSlug) ??
+    preferredWorkspaceSlugs
+      .map((slug) => workspaceRows.find((workspace) => workspace.slug === slug))
+      .find((workspace) => Boolean(workspace)) ??
+    workspaceRows[0];
+
+  if (!activeWorkspace?.slug) {
+    await clearActiveWorkspaceCookie();
+    return;
+  }
+
+  await setActiveWorkspaceCookie(activeWorkspace.slug);
 }
 
 function isLocalAppEnv() {
@@ -141,6 +209,10 @@ export async function loginAction(
     await ensureDefaultWorkspaceMembership(signInResult.data.user.id);
   }
 
+  if (signInResult.data.user?.id) {
+    await syncActiveWorkspaceCookieForUser(signInResult.data.user.id);
+  }
+
   redirect("/app/dashboard");
 }
 
@@ -196,6 +268,7 @@ export async function signupAction(
       if (!signInResult.error) {
         if (signInResult.data.user?.id) {
           await ensureDefaultWorkspaceMembership(signInResult.data.user.id);
+          await syncActiveWorkspaceCookieForUser(signInResult.data.user.id);
         }
         redirect("/app/dashboard");
       }
@@ -205,6 +278,9 @@ export async function signupAction(
   if (data.session) {
     if (data.user?.id && isLocalAppEnv()) {
       await ensureDefaultWorkspaceMembership(data.user.id);
+    }
+    if (data.user?.id) {
+      await syncActiveWorkspaceCookieForUser(data.user.id);
     }
     redirect("/app/dashboard");
   }
@@ -220,5 +296,6 @@ export async function signupAction(
 export async function signOutAction() {
   const supabase = await createSupabaseActionClient();
   await supabase.auth.signOut();
+  await clearActiveWorkspaceCookie();
   redirect("/login");
 }

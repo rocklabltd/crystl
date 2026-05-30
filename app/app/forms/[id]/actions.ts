@@ -89,7 +89,10 @@ export async function updateFormFieldAction(formId: string, fieldId: string, for
   }
 
   const sortOrder = Number(parsed.data.sort_order);
-  if (!Number.isFinite(sortOrder)) {
+  const stepKey = String(formData.get("step_key") || "").trim().toLowerCase();
+  const stepTitle = String(formData.get("step_title") || "").trim();
+
+  if (!Number.isFinite(sortOrder) || !/^[a-z0-9-]+$/.test(stepKey) || !stepTitle) {
     redirect(`/app/forms/${formId}?error=validation`);
   }
 
@@ -131,6 +134,8 @@ export async function updateFormFieldAction(formId: string, fieldId: string, for
     .from("form_fields")
     .update({
       label: parsed.data.label,
+      step_key: stepKey,
+      step_title: stepTitle,
       placeholder: parsed.data.placeholder || null,
       help_text: parsed.data.help_text || null,
       required: parsed.data.required === "true",

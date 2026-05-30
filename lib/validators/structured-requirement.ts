@@ -16,12 +16,23 @@ export const structuredRequirementSchema = z.object({
 });
 
 export const supplierRfqSchema = z.object({
+  supplier_id: z.string().trim().optional(),
   supplier_name: z.string().trim().min(1, "Supplier name is required"),
   supplier_contact_name: z.string().trim().optional(),
+  supplier_contact_method: z.enum(["", "email", "whatsapp", "alibaba"]).default(""),
+  supplier_contact_value: z.string().trim().optional(),
   supplier_email: z.union([z.literal(""), z.email("Supplier email must be valid")]),
   rfq_subject: z.string().trim().optional(),
   rfq_body: z.string().trim().optional(),
   status: z.enum(["draft", "sent"]).default("draft"),
+});
+
+export const supplierDirectorySchema = z.object({
+  name: z.string().trim().min(1, "Supplier name is required"),
+  contact_name: z.string().trim().optional(),
+  contact_method: z.enum(["email", "whatsapp", "alibaba"]),
+  contact_value: z.string().trim().min(1, "Contact detail is required"),
+  notes: z.string().trim().optional(),
 });
 
 export const supplierResponseSchema = z.object({
@@ -65,7 +76,6 @@ export const opportunityWorkflowSchema = z
       "won",
       "lost",
     ]),
-    priority: z.enum(["low", "normal", "high", "urgent"]),
     outcome_reason: z.string().trim().optional(),
   })
   .superRefine((value, ctx) => {

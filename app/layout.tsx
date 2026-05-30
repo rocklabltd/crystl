@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Crystl V1",
+  title: "Crystl v1.1",
   description: "Multi-workspace request to quote workflow app.",
 };
 
@@ -19,3 +19,4 @@ export default function RootLayout({
     </html>
   );
 }
+

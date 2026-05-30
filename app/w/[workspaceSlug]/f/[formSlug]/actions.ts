@@ -4,6 +4,8 @@ import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 
+import { sendAdminEnquiryNotification } from "@/lib/admin-enquiry-notifications";
+import { sendCustomerEnquiryConfirmation } from "@/lib/admin-enquiry-notifications";
 import { validatePublicFormSubmission } from "@/lib/validators/public-form";
 
 import type { PublicFormField, PublicFormState } from "./form-state";
@@ -213,5 +215,63 @@ export async function submitPublicForm(
     }
   }
 
-  redirect(`/w/${workspaceSlug}/f/${formSlug}/success`);
+  try {
+    const { data: workspace } = await actionSupabase
+      .from("workspaces")
+      .select("brand_name, name, slug")
+      .eq("id", workspaceId)
+      .single();
+
+    if (workspace) {
+      await sendAdminEnquiryNotification({
+        payload,
+        requestId,
+        source: "website_form",
+        workspaceBrand: workspace.brand_name || workspace.name,
+        workspaceId,
+        workspaceSlug: workspace.slug,
+      });
+
+      await sendCustomerEnquiryConfirmation({
+        payload,
+        requestId,
+        workspaceBrand: workspace.brand_name || workspace.name,
+        workspaceId,
+      });
+    }
+  } catch (notificationError) {
+    console.error("Public form notification error:", notificationError);
+  }
+
+  const { data: opportunity } = await actionSupabase
+    .from("opportunities")
+    .select("id, ref_code")
+    .eq("request_id", requestId)
+    .maybeSingle();
+
+  const successParams = new URLSearchParams();
+
+  if (opportunity?.ref_code) {
+    successParams.set("ref", opportunity.ref_code);
+  }
+
+  if (payload.product_type?.trim()) {
+    successParams.set("product", payload.product_type.trim());
+  }
+
+  if (payload.proposed_format?.trim()) {
+    successParams.set("format", payload.proposed_format.trim());
+  }
+
+  if (payload.pack_size?.trim()) {
+    successParams.set("packSize", payload.pack_size.trim());
+  }
+
+  if (payload.packaging_preference?.trim()) {
+    successParams.set("packaging", payload.packaging_preference.trim());
+  }
+
+  const successQuery = successParams.toString();
+
+  redirect(`/w/${workspaceSlug}/f/${formSlug}/success${successQuery ? `?${successQuery}` : ""}`);
 }

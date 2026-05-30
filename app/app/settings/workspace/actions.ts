@@ -10,7 +10,7 @@ export async function updateWorkspaceSettingsAction(formData: FormData) {
   const { workspace, membership } = await requireWorkspaceContext();
 
   if (membership.role !== "owner") {
-    redirect("/app/settings/workspace?error=forbidden");
+    redirect("/app/settings?error=forbidden");
   }
 
   const parsed = workspaceSettingsSchema.safeParse({
@@ -18,12 +18,18 @@ export async function updateWorkspaceSettingsAction(formData: FormData) {
     brand_name: formData.get("brand_name"),
     default_currency: formData.get("default_currency"),
     quote_prefix: formData.get("quote_prefix"),
+    assistant_name: formData.get("assistant_name"),
+    public_phone: formData.get("public_phone"),
+    public_email: String(formData.get("public_email") ?? "").trim(),
+    public_postal_address: formData.get("public_postal_address"),
+    admin_notification_email: String(formData.get("admin_notification_email") ?? "").trim(),
+    inbound_email_poll_hour: formData.get("inbound_email_poll_hour"),
     primary_colour: String(formData.get("primary_colour") ?? "").trim(),
     logo_url: String(formData.get("logo_url") ?? "").trim(),
   });
 
   if (!parsed.success) {
-    redirect("/app/settings/workspace?error=validation");
+    redirect("/app/settings?error=validation");
   }
 
   const supabase = await createSupabaseActionClient();
@@ -34,6 +40,12 @@ export async function updateWorkspaceSettingsAction(formData: FormData) {
       brand_name: parsed.data.brand_name || null,
       default_currency: parsed.data.default_currency,
       quote_prefix: parsed.data.quote_prefix,
+      assistant_name: parsed.data.assistant_name || null,
+      public_phone: parsed.data.public_phone || null,
+      public_email: parsed.data.public_email || null,
+      public_postal_address: parsed.data.public_postal_address || null,
+      admin_notification_email: parsed.data.admin_notification_email || null,
+      inbound_email_poll_hour: parsed.data.inbound_email_poll_hour,
       primary_colour: parsed.data.primary_colour || null,
       logo_url: parsed.data.logo_url || null,
       updated_at: new Date().toISOString(),
@@ -42,8 +54,8 @@ export async function updateWorkspaceSettingsAction(formData: FormData) {
 
   if (error) {
     console.error("Workspace settings update error:", error);
-    redirect("/app/settings/workspace?error=save");
+    redirect("/app/settings?error=save");
   }
 
-  redirect("/app/settings/workspace?saved=workspace");
+  redirect("/app/settings?saved=workspace");
 }

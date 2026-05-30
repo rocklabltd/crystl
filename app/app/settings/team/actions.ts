@@ -10,7 +10,7 @@ export async function updateWorkspaceMemberRoleAction(memberId: string, formData
   const { workspace, membership, user } = await requireWorkspaceContext();
 
   if (membership.role !== "owner") {
-    redirect("/app/settings/team?error=forbidden");
+    redirect("/app/settings?error=forbidden");
   }
 
   const parsed = workspaceMemberRoleSchema.safeParse({
@@ -18,7 +18,7 @@ export async function updateWorkspaceMemberRoleAction(memberId: string, formData
   });
 
   if (!parsed.success) {
-    redirect("/app/settings/team?error=validation");
+    redirect("/app/settings?error=validation");
   }
 
   const supabase = await createSupabaseActionClient();
@@ -30,7 +30,7 @@ export async function updateWorkspaceMemberRoleAction(memberId: string, formData
     .single();
 
   if (targetError || !targetMembership) {
-    redirect("/app/settings/team?error=save");
+    redirect("/app/settings?error=save");
   }
 
   if (targetMembership.role === "owner" && parsed.data.role !== "owner") {
@@ -41,7 +41,7 @@ export async function updateWorkspaceMemberRoleAction(memberId: string, formData
       .eq("role", "owner");
 
     if ((count ?? 0) <= 1) {
-      redirect("/app/settings/team?error=last-owner");
+      redirect("/app/settings?error=last-owner");
     }
   }
 
@@ -53,7 +53,7 @@ export async function updateWorkspaceMemberRoleAction(memberId: string, formData
 
   if (error) {
     console.error("Workspace member role update error:", error);
-    redirect("/app/settings/team?error=save");
+    redirect("/app/settings?error=save");
   }
 
   await supabase.from("activity_logs").insert({
@@ -65,5 +65,5 @@ export async function updateWorkspaceMemberRoleAction(memberId: string, formData
     metadata_json: { workspace_member_id: memberId, role: parsed.data.role },
   });
 
-  redirect("/app/settings/team?saved=role");
+  redirect("/app/settings?saved=role");
 }

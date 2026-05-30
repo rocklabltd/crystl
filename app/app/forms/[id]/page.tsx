@@ -1,8 +1,11 @@
 import Link from "next/link";
+import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 
+import CopyTextButton from "@/components/CopyTextButton";
 import { requireWorkspaceContext } from "@/lib/auth";
-import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { buildFormSnippet, buildPublicFormUrl } from "@/lib/forms/embed-snippet";
+import { createSupabaseServerComponentClient } from "@/lib/supabase/server";
 
 import { updateFormFieldAction, updateFormTemplateBasicsAction } from "./actions";
 
@@ -34,7 +37,7 @@ export default async function FormDetailPage({ params, searchParams }: { params:
   const { id } = await params;
   const resolvedSearchParams = await searchParams;
   const message = flashMessage(resolvedSearchParams.error, resolvedSearchParams.saved);
-  const supabase = createSupabaseAdminClient();
+  const supabase = await createSupabaseServerComponentClient();
 
   const { data: form, error } = await supabase
     .from("form_templates")
@@ -49,11 +52,23 @@ export default async function FormDetailPage({ params, searchParams }: { params:
 
   const { data: fields } = await supabase
     .from("form_fields")
-    .select("id, field_key, label, field_type, required, placeholder, help_text, options_json, conditional_logic_json, sort_order, is_active")
+    .select("id, field_key, label, field_type, required, placeholder, help_text, options_json, conditional_logic_json, sort_order, is_active, step_key, step_title")
     .eq("form_template_id", form.id)
     .order("sort_order", { ascending: true });
 
   const updateBasics = updateFormTemplateBasicsAction.bind(null, form.id);
+  const headerStore = await headers();
+  const host = headerStore.get("x-forwarded-host") || headerStore.get("host") || "";
+  const protocol = headerStore.get("x-forwarded-proto") || "https";
+  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || (host ? `${protocol}://${host}` : "")).replace(/\/$/, "");
+  const publicFormUrl = buildPublicFormUrl({ appUrl, formSlug: form.slug, workspaceSlug: workspace.slug });
+  const snippets = buildFormSnippet({
+    appUrl,
+    formName: form.name,
+    formSlug: form.slug,
+    workspaceName: workspace.brand_name || workspace.name,
+    workspaceSlug: workspace.slug,
+  });
 
   return (
     <div>
@@ -62,7 +77,7 @@ export default async function FormDetailPage({ params, searchParams }: { params:
           <Link href="/app/forms" className="text-sm text-neutral-500 underline underline-offset-4">Back to forms</Link>
           <p className="mt-4 text-xs font-semibold uppercase tracking-[0.24em] text-neutral-500">Form detail</p>
           <h1 className="mt-2 text-3xl font-semibold text-neutral-950">{form.name}</h1>
-          <p className="mt-2 text-neutral-600">Public URL: /w/{workspace.slug}/f/{form.slug}</p>
+          <p className="mt-2 text-neutral-600">Public URL: {publicFormUrl}</p>
           <div className="mt-4 flex flex-wrap gap-3 text-sm">
             <Link href={`/w/${workspace.slug}/f/${form.slug}`} target="_blank" className="inline-flex rounded-xl border border-black/10 px-4 py-3 font-medium text-neutral-700">
               Open hosted form
@@ -79,6 +94,33 @@ export default async function FormDetailPage({ params, searchParams }: { params:
       </div>
 
       {message ? <p className={["mt-6 rounded-2xl px-4 py-3 text-sm", message.tone === "success" ? "border border-green-200 bg-green-50 text-green-800" : "border border-red-200 bg-red-50 text-red-700"].join(" ")}>{message.text}</p> : null}
+
+      <section className="mt-6 rounded-3xl border border-black/8 bg-white p-6">
+        <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+          <div>
+            <h2 className="text-xl font-semibold text-neutral-950">Embed code</h2>
+            <p className="mt-1 text-sm text-neutral-600">Copy the HTML directly from here instead of downloading a file first.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <CopyTextButton text={snippets.iframe} label="Copy iframe code" />
+            <CopyTextButton text={snippets.button} label="Copy button code" />
+          </div>
+        </div>
+
+        <div className="mt-5 grid gap-4 xl:grid-cols-2">
+          <div>
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-sm font-medium text-neutral-900">Iframe snippet</h3>
+              <span className="text-xs uppercase tracking-[0.18em] text-neutral-500">Recommended</span>
+            </div>
+            <textarea readOnly value={snippets.iframe} className="mt-2 min-h-72 w-full rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-3 font-mono text-xs text-neutral-800" />
+          </div>
+          <div>
+            <h3 className="text-sm font-medium text-neutral-900">Button snippet</h3>
+            <textarea readOnly value={snippets.button} className="mt-2 min-h-72 w-full rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-3 font-mono text-xs text-neutral-800" />
+          </div>
+        </div>
+      </section>
 
       <section className="mt-6 rounded-3xl border border-black/8 bg-white p-6">
         <h2 className="text-xl font-semibold text-neutral-950">Template basics</h2>
@@ -99,7 +141,7 @@ export default async function FormDetailPage({ params, searchParams }: { params:
       <section className="mt-6 space-y-4">
         <div>
           <h2 className="text-xl font-semibold text-neutral-950">Fields</h2>
-          <p className="mt-1 text-sm text-neutral-600">Edit labels, helpers, ordering, options, and conditional visibility for each hosted field without touching raw JSON.</p>
+          <p className="mt-1 text-sm text-neutral-600">Edit labels, step grouping, ordering, options, and conditional visibility for each hosted field without touching raw JSON.</p>
         </div>
         {(fields ?? []).map((field) => {
           const updateField = updateFormFieldAction.bind(null, form.id, field.id);
@@ -114,6 +156,8 @@ export default async function FormDetailPage({ params, searchParams }: { params:
               </div>
               <div className="mt-5 grid gap-4 md:grid-cols-2">
                 <div><label className="block text-sm font-medium text-neutral-800">Label</label><input name="label" defaultValue={field.label} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-3" /></div>
+                <div><label className="block text-sm font-medium text-neutral-800">Step key</label><input name="step_key" defaultValue={field.step_key || "product-details"} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-3" placeholder="e.g. company-contact" /></div>
+                <div><label className="block text-sm font-medium text-neutral-800">Step title</label><input name="step_title" defaultValue={field.step_title || "Product details"} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-3" placeholder="e.g. Product details" /></div>
                 <div><label className="block text-sm font-medium text-neutral-800">Sort order</label><input name="sort_order" type="number" defaultValue={field.sort_order} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-3" /></div>
                 <div><label className="block text-sm font-medium text-neutral-800">Placeholder</label><input name="placeholder" defaultValue={field.placeholder || ""} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-3" /></div>
                 <div><label className="block text-sm font-medium text-neutral-800">Help text</label><input name="help_text" defaultValue={field.help_text || ""} className="mt-1 w-full rounded-xl border border-neutral-200 px-4 py-3" /></div>
@@ -168,5 +212,3 @@ export default async function FormDetailPage({ params, searchParams }: { params:
     </div>
   );
 }
-
-

@@ -5,6 +5,16 @@ export const workspaceSettingsSchema = z.object({
   brand_name: z.string().trim().optional(),
   default_currency: z.string().trim().min(1, "Default currency is required"),
   quote_prefix: z.string().trim().min(1, "Quote prefix is required").max(10, "Quote prefix is too long"),
+  assistant_name: z.string().trim().optional(),
+  public_phone: z.string().trim().optional(),
+  public_email: z.union([z.literal(""), z.email("Public email must be valid")]),
+  public_postal_address: z.string().trim().optional(),
+  admin_notification_email: z.union([z.literal(""), z.email("Notification email must be valid")]),
+  inbound_email_poll_hour: z.coerce
+    .number()
+    .int("Inbox poll hour must be a whole hour")
+    .min(0, "Inbox poll hour must be between 0 and 23")
+    .max(23, "Inbox poll hour must be between 0 and 23"),
   primary_colour: z.union([
     z.literal(""),
     z.string().trim().regex(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, "Primary colour must be a hex value"),

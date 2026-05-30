@@ -3,7 +3,7 @@
 import { redirect } from "next/navigation";
 
 import { requireWorkspaceContext } from "@/lib/auth";
-import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { createSupabaseActionClient } from "@/lib/supabase/server";
 import {
   customerQuoteSchema,
   opportunityWorkflowSchema,
@@ -34,6 +34,51 @@ function toLineText(value?: unknown) {
   }
 
   return value.map((item) => String(item)).join("\n");
+}
+
+async function resolveSupplierSnapshot(
+  supabase: Awaited<ReturnType<typeof createSupabaseActionClient>>,
+  workspaceId: string,
+  supplierId: string | undefined,
+  fallback: {
+    supplier_name: string;
+    supplier_contact_name?: string;
+    supplier_contact_method?: "" | "email" | "whatsapp" | "alibaba";
+    supplier_contact_value?: string;
+    supplier_email?: string;
+  }
+) {
+  if (supplierId) {
+    const { data: supplier } = await supabase
+      .from("suppliers")
+      .select("id, name, contact_name, contact_method, contact_value")
+      .eq("id", supplierId)
+      .eq("workspace_id", workspaceId)
+      .maybeSingle();
+
+    if (supplier) {
+      return {
+        supplier_id: supplier.id,
+        supplier_name: supplier.name,
+        supplier_contact_name: supplier.contact_name,
+        supplier_contact_method: supplier.contact_method,
+        supplier_contact_value: supplier.contact_value,
+        supplier_email: supplier.contact_method === "email" ? supplier.contact_value : null,
+      };
+    }
+  }
+
+  const contactMethod = fallback.supplier_contact_method || (fallback.supplier_email ? "email" : "");
+  const contactValue = fallback.supplier_contact_value || fallback.supplier_email || null;
+
+  return {
+    supplier_id: null,
+    supplier_name: fallback.supplier_name,
+    supplier_contact_name: fallback.supplier_contact_name || null,
+    supplier_contact_method: contactMethod || null,
+    supplier_contact_value: contactValue,
+    supplier_email: contactMethod === "email" ? contactValue : fallback.supplier_email || null,
+  };
 }
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
@@ -86,7 +131,7 @@ const opportunityStageOrder = [
 ] as const;
 
 async function advanceOpportunityStage(
-  supabase: ReturnType<typeof createSupabaseAdminClient>,
+  supabase: Awaited<ReturnType<typeof createSupabaseActionClient>>,
   opportunity: { id: string; stage: string },
   nextStage: (typeof opportunityStageOrder)[number]
 ) {
@@ -125,7 +170,7 @@ async function requireEditableOpportunity(opportunityId: string) {
     redirect(`/app/opportunities/${opportunityId}?error=forbidden`);
   }
 
-  const supabase = createSupabaseAdminClient();
+  const supabase = await createSupabaseActionClient();
   const { data: opportunity, error } = await supabase
     .from("opportunities")
     .select("id, request_id, title, stage, priority, outcome_reason")
@@ -148,7 +193,7 @@ async function requireSupplierRfq(opportunityId: string, rfqId: string) {
   const context = await requireEditableOpportunity(opportunityId);
   const { data: rfq, error } = await context.supabase
     .from("supplier_rfqs")
-    .select("id, supplier_name, supplier_contact_name, supplier_email, rfq_subject, rfq_body, status, sent_at")
+    .select("id, supplier_id, supplier_name, supplier_contact_name, supplier_contact_method, supplier_contact_value, supplier_email, rfq_subject, rfq_body, status, sent_at")
     .eq("id", rfqId)
     .eq("opportunity_id", opportunityId)
     .single();
@@ -201,25 +246,20 @@ async function requireCustomerQuote(opportunityId: string, quoteId: string) {
   return { ...context, quote };
 }
 
-async function createQuoteNumber(opportunityId: string, workspaceId: string, quotePrefix: string | null) {
-  const supabase = createSupabaseAdminClient();
-  const { data: opportunityIds } = await supabase
-    .from("opportunities")
-    .select("id")
-    .eq("workspace_id", workspaceId);
+async function createQuoteNumber(
+  supabase: Awaited<ReturnType<typeof createSupabaseActionClient>>,
+  workspaceId: string
+) {
+  const { data, error } = await supabase.rpc("generate_workspace_quote_number", {
+    target_workspace_id: workspaceId,
+  });
 
-  const ids = (opportunityIds ?? []).map((item) => item.id);
-  const { data: quotes } = ids.length
-    ? await supabase
-        .from("customer_quotes")
-        .select("id")
-        .in("opportunity_id", ids)
-    : { data: [] as { id: string }[] };
+  if (error || !data) {
+    console.error("Quote number generation error:", error);
+    throw new Error("quote_number_generation_failed");
+  }
 
-  const nextNumber = String((quotes?.length ?? 0) + 1).padStart(4, "0");
-  const prefix = quotePrefix || "Q";
-
-  return `${prefix}-Q-${nextNumber}-V1`;
+  return data;
 }
 
 function createRevisionQuoteNumber(quoteNumber: string, nextVersion: number) {
@@ -235,25 +275,28 @@ export async function updateOpportunityWorkflowAction(opportunityId: string, for
 
   const parsed = opportunityWorkflowSchema.safeParse({
     stage: formData.get("stage"),
-    priority: formData.get("priority"),
-    outcome_reason: formData.get("outcome_reason"),
+    outcome_reason: formData.get("outcome_reason") ?? undefined,
   });
 
   if (!parsed.success) {
-    redirect(`/app/opportunities/${opportunityId}?error=validation`);
+    const requestedStage = String(formData.get("stage") || "");
+    const requestedOutcomeReason = String(formData.get("outcome_reason") || "").trim();
+
+    if ((requestedStage === "won" || requestedStage === "lost") && !requestedOutcomeReason) {
+      redirect(`/app/opportunities/${opportunityId}?error=close_reason&tab=overview`);
+    }
+
+    redirect(`/app/opportunities/${opportunityId}?error=validation&tab=overview`);
   }
 
   const stageChanged = opportunity.stage !== parsed.data.stage;
-  const priorityChanged = opportunity.priority !== parsed.data.priority;
   const normalizedOutcomeReason = parsed.data.stage === "won" || parsed.data.stage === "lost"
     ? parsed.data.outcome_reason || null
     : null;
-
   const { error } = await supabase
     .from("opportunities")
     .update({
       stage: parsed.data.stage,
-      priority: parsed.data.priority,
       outcome_reason: normalizedOutcomeReason,
       closed_at: parsed.data.stage === "won" || parsed.data.stage === "lost" ? new Date().toISOString() : null,
       updated_at: new Date().toISOString(),
@@ -263,15 +306,12 @@ export async function updateOpportunityWorkflowAction(opportunityId: string, for
 
   if (error) {
     console.error("Opportunity workflow update error:", error);
-    redirect(`/app/opportunities/${opportunityId}?error=save`);
+    redirect(`/app/opportunities/${opportunityId}?error=save&tab=overview`);
   }
 
   const activityParts = [] as string[];
   if (stageChanged) {
     activityParts.push(`stage changed to ${parsed.data.stage.replaceAll("_", " ")}`);
-  }
-  if (priorityChanged) {
-    activityParts.push(`priority set to ${parsed.data.priority}`);
   }
   if ((parsed.data.stage === "won" || parsed.data.stage === "lost") && normalizedOutcomeReason) {
     activityParts.push(`outcome noted: ${normalizedOutcomeReason}`);
@@ -281,18 +321,88 @@ export async function updateOpportunityWorkflowAction(opportunityId: string, for
     workspace_id: workspace.id,
     opportunity_id: opportunityId,
     user_id: user.id,
-    activity_type: stageChanged ? "opportunity_stage_updated" : "opportunity_priority_updated",
+    activity_type: "opportunity_stage_updated",
     activity_text: activityParts.length
       ? `Opportunity updated - ${activityParts.join(", ")}`
       : "Opportunity workflow updated",
     metadata_json: {
       stage: parsed.data.stage,
-      priority: parsed.data.priority,
       outcome_reason: normalizedOutcomeReason,
     },
   });
 
   redirect(`/app/opportunities/${opportunityId}?saved=workflow`);
+}
+
+export async function saveOpportunityNotesAction(opportunityId: string, formData: FormData) {
+  const { workspace, user, supabase } = await requireEditableOpportunity(opportunityId);
+  const internalNotes = String(formData.get("internal_notes") ?? "").trim();
+
+  const { error } = await supabase
+    .from("opportunities")
+    .update({
+      internal_notes: internalNotes || null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", opportunityId)
+    .eq("workspace_id", workspace.id);
+
+  if (error) {
+    console.error("Opportunity notes update error:", error);
+    redirect(`/app/opportunities/${opportunityId}?error=save_notes&tab=overview`);
+  }
+
+  await supabase.from("activity_logs").insert({
+    workspace_id: workspace.id,
+    opportunity_id: opportunityId,
+    user_id: user.id,
+    activity_type: "opportunity_notes_updated",
+    activity_text: internalNotes ? "Internal notes updated" : "Internal notes cleared",
+    metadata_json: {
+      has_notes: Boolean(internalNotes),
+      source: "opportunity_detail",
+    },
+  });
+
+  redirect(`/app/opportunities/${opportunityId}?saved=notes&tab=overview`);
+}
+
+export async function saveOpportunityDealAmountAction(opportunityId: string, formData: FormData) {
+  const { workspace, user, supabase } = await requireEditableOpportunity(opportunityId);
+  const rawDealAmount = String(formData.get("deal_amount") ?? "").trim();
+  const dealAmount = rawDealAmount ? Number(rawDealAmount) : null;
+
+  if (rawDealAmount && !Number.isFinite(dealAmount)) {
+    redirect(`/app/opportunities/${opportunityId}?error=validation&tab=overview`);
+  }
+
+  const { error } = await supabase
+    .from("opportunities")
+    .update({
+      deal_amount: dealAmount,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", opportunityId)
+    .eq("workspace_id", workspace.id);
+
+  if (error) {
+    console.error("Opportunity deal amount update error:", error);
+    redirect(`/app/opportunities/${opportunityId}?error=save_deal_amount&tab=overview`);
+  }
+
+  await supabase.from("activity_logs").insert({
+    workspace_id: workspace.id,
+    opportunity_id: opportunityId,
+    user_id: user.id,
+    activity_type: "opportunity_deal_amount_updated",
+    activity_text: dealAmount != null ? `Deal amount set to ${dealAmount}` : "Deal amount cleared",
+    metadata_json: {
+      deal_amount: dealAmount,
+      source: "opportunity_detail",
+    },
+  });
+
+  redirect(`/app/opportunities/${opportunityId}?saved=deal_amount&tab=overview`);
 }
 
 export async function saveStructuredRequirementAction(opportunityId: string, formData: FormData) {
@@ -372,8 +482,11 @@ export async function createSupplierRfqAction(opportunityId: string, formData: F
   const nextStatus = submitIntent === "sent" ? "sent" : "draft";
 
   const parsed = supplierRfqSchema.safeParse({
+    supplier_id: formData.get("supplier_id"),
     supplier_name: formData.get("supplier_name"),
     supplier_contact_name: formData.get("supplier_contact_name"),
+    supplier_contact_method: formData.get("supplier_contact_method"),
+    supplier_contact_value: formData.get("supplier_contact_value"),
     supplier_email: String(formData.get("supplier_email") ?? "").trim(),
     rfq_subject: formData.get("rfq_subject"),
     rfq_body: formData.get("rfq_body"),
@@ -384,14 +497,24 @@ export async function createSupplierRfqAction(opportunityId: string, formData: F
     redirect(`/app/opportunities/${opportunityId}?tab=rfqs&error=validation`);
   }
 
+  const supplierSnapshot = await resolveSupplierSnapshot(supabase, workspace.id, parsed.data.supplier_id, {
+    supplier_name: parsed.data.supplier_name,
+    supplier_contact_name: parsed.data.supplier_contact_name,
+    supplier_contact_method: parsed.data.supplier_contact_method,
+    supplier_contact_value: parsed.data.supplier_contact_value,
+    supplier_email: parsed.data.supplier_email,
+  });
   const sentAt = parsed.data.status === "sent" ? new Date().toISOString() : null;
   const { data: createdRfq, error } = await supabase
     .from("supplier_rfqs")
     .insert({
       opportunity_id: opportunityId,
-      supplier_name: parsed.data.supplier_name,
-      supplier_contact_name: parsed.data.supplier_contact_name || null,
-      supplier_email: parsed.data.supplier_email || null,
+      supplier_id: supplierSnapshot.supplier_id,
+      supplier_name: supplierSnapshot.supplier_name,
+      supplier_contact_name: supplierSnapshot.supplier_contact_name,
+      supplier_contact_method: supplierSnapshot.supplier_contact_method,
+      supplier_contact_value: supplierSnapshot.supplier_contact_value,
+      supplier_email: supplierSnapshot.supplier_email,
       rfq_subject: parsed.data.rfq_subject || null,
       rfq_body: parsed.data.rfq_body || null,
       status: parsed.data.status,
@@ -402,7 +525,7 @@ export async function createSupplierRfqAction(opportunityId: string, formData: F
     .single();
 
   if (error || !createdRfq) {
-    console.error("Supplier RFQ create error:", error);
+    console.error("Supplier message create error:", error);
     redirect(`/app/opportunities/${opportunityId}?tab=rfqs&error=save`);
   }
 
@@ -413,9 +536,9 @@ export async function createSupplierRfqAction(opportunityId: string, formData: F
     activity_type: parsed.data.status === "sent" ? "rfq_marked_sent" : "rfq_created",
     activity_text:
       parsed.data.status === "sent"
-        ? `Supplier RFQ sent to ${parsed.data.supplier_name}`
-        : `Supplier RFQ created for ${parsed.data.supplier_name}`,
-    metadata_json: { supplier_name: parsed.data.supplier_name, supplier_rfq_id: createdRfq.id },
+        ? `Supplier message sent to ${supplierSnapshot.supplier_name}`
+        : `Supplier message draft created for ${supplierSnapshot.supplier_name}`,
+    metadata_json: { supplier_name: supplierSnapshot.supplier_name, supplier_rfq_id: createdRfq.id, supplier_id: supplierSnapshot.supplier_id },
   });
 
   if (parsed.data.status === "sent") {
@@ -441,7 +564,7 @@ export async function markSupplierRfqSentAction(opportunityId: string, rfqId: st
     .eq("opportunity_id", opportunityId);
 
   if (error) {
-    console.error("Supplier RFQ mark sent error:", error);
+    console.error("Supplier message mark sent error:", error);
     redirect(`/app/opportunities/${opportunityId}?tab=rfqs&error=save`);
   }
 
@@ -450,7 +573,7 @@ export async function markSupplierRfqSentAction(opportunityId: string, rfqId: st
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "rfq_marked_sent",
-    activity_text: `Supplier RFQ sent to ${rfq.supplier_name}`,
+    activity_text: `Supplier message sent to ${rfq.supplier_name}`,
     metadata_json: { supplier_rfq_id: rfqId, supplier_name: rfq.supplier_name },
   });
 
@@ -463,8 +586,11 @@ export async function updateSupplierRfqAction(opportunityId: string, rfqId: stri
   const { workspace, user, supabase } = await requireSupplierRfq(opportunityId, rfqId);
 
   const parsed = supplierRfqSchema.safeParse({
+    supplier_id: formData.get("supplier_id"),
     supplier_name: formData.get("supplier_name"),
     supplier_contact_name: formData.get("supplier_contact_name"),
+    supplier_contact_method: formData.get("supplier_contact_method"),
+    supplier_contact_value: formData.get("supplier_contact_value"),
     supplier_email: String(formData.get("supplier_email") ?? "").trim(),
     rfq_subject: formData.get("rfq_subject"),
     rfq_body: formData.get("rfq_body"),
@@ -475,13 +601,23 @@ export async function updateSupplierRfqAction(opportunityId: string, rfqId: stri
     redirect(`/app/opportunities/${opportunityId}/rfqs/${rfqId}?error=validation`);
   }
 
+  const supplierSnapshot = await resolveSupplierSnapshot(supabase, workspace.id, parsed.data.supplier_id, {
+    supplier_name: parsed.data.supplier_name,
+    supplier_contact_name: parsed.data.supplier_contact_name,
+    supplier_contact_method: parsed.data.supplier_contact_method,
+    supplier_contact_value: parsed.data.supplier_contact_value,
+    supplier_email: parsed.data.supplier_email,
+  });
   const sentAt = parsed.data.status === "sent" ? new Date().toISOString() : null;
   const { error } = await supabase
     .from("supplier_rfqs")
     .update({
-      supplier_name: parsed.data.supplier_name,
-      supplier_contact_name: parsed.data.supplier_contact_name || null,
-      supplier_email: parsed.data.supplier_email || null,
+      supplier_id: supplierSnapshot.supplier_id,
+      supplier_name: supplierSnapshot.supplier_name,
+      supplier_contact_name: supplierSnapshot.supplier_contact_name,
+      supplier_contact_method: supplierSnapshot.supplier_contact_method,
+      supplier_contact_value: supplierSnapshot.supplier_contact_value,
+      supplier_email: supplierSnapshot.supplier_email,
       rfq_subject: parsed.data.rfq_subject || null,
       rfq_body: parsed.data.rfq_body || null,
       status: parsed.data.status,
@@ -492,7 +628,7 @@ export async function updateSupplierRfqAction(opportunityId: string, rfqId: stri
     .eq("opportunity_id", opportunityId);
 
   if (error) {
-    console.error("Supplier RFQ update error:", error);
+    console.error("Supplier message update error:", error);
     redirect(`/app/opportunities/${opportunityId}/rfqs/${rfqId}?error=save`);
   }
 
@@ -501,8 +637,8 @@ export async function updateSupplierRfqAction(opportunityId: string, rfqId: stri
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "rfq_updated",
-    activity_text: `Supplier RFQ updated for ${parsed.data.supplier_name}`,
-    metadata_json: { supplier_rfq_id: rfqId },
+    activity_text: `Supplier message updated for ${supplierSnapshot.supplier_name}`,
+    metadata_json: { supplier_rfq_id: rfqId, supplier_id: supplierSnapshot.supplier_id },
   });
 
   redirect(`/app/opportunities/${opportunityId}?tab=rfqs&saved=rfq_updated`);
@@ -513,8 +649,11 @@ export async function duplicateSupplierRfqAction(opportunityId: string, rfqId: s
 
   const { error } = await supabase.from("supplier_rfqs").insert({
     opportunity_id: opportunityId,
+    supplier_id: rfq.supplier_id,
     supplier_name: rfq.supplier_name,
     supplier_contact_name: rfq.supplier_contact_name,
+    supplier_contact_method: rfq.supplier_contact_method,
+    supplier_contact_value: rfq.supplier_contact_value,
     supplier_email: rfq.supplier_email,
     rfq_subject: rfq.rfq_subject,
     rfq_body: rfq.rfq_body,
@@ -524,7 +663,7 @@ export async function duplicateSupplierRfqAction(opportunityId: string, rfqId: s
   });
 
   if (error) {
-    console.error("Supplier RFQ duplicate error:", error);
+    console.error("Supplier message duplicate error:", error);
     redirect(`/app/opportunities/${opportunityId}/rfqs/${rfqId}?error=save`);
   }
 
@@ -533,7 +672,7 @@ export async function duplicateSupplierRfqAction(opportunityId: string, rfqId: s
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "rfq_duplicated",
-    activity_text: `Supplier RFQ duplicated for ${rfq.supplier_name}`,
+    activity_text: `Supplier message duplicated for ${rfq.supplier_name}`,
     metadata_json: { supplier_rfq_id: rfqId },
   });
 
@@ -605,7 +744,7 @@ export async function createSupplierResponseAction(opportunityId: string, formDa
   });
 
   if (error) {
-    console.error("Supplier response create error:", error);
+    console.error("Supplier reply create error:", error);
     redirect(`/app/opportunities/${opportunityId}?tab=responses&error=save`);
   }
 
@@ -614,7 +753,7 @@ export async function createSupplierResponseAction(opportunityId: string, formDa
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "supplier_response_logged",
-    activity_text: `Supplier response logged for ${rfq.supplier_name}`,
+    activity_text: `Supplier reply logged for ${rfq.supplier_name}`,
     metadata_json: {
       supplier_rfq_id: parsed.data.supplier_rfq_id,
       preferred: parsed.data.selected_for_quote === "true",
@@ -693,13 +832,12 @@ export async function updateSupplierResponseAction(opportunityId: string, respon
       response_notes: parsed.data.response_notes || null,
       raw_response_text: parsed.data.raw_response_text || null,
       selected_for_quote: parsed.data.selected_for_quote === "true",
-      received_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     })
     .eq("id", responseId);
 
   if (error) {
-    console.error("Supplier response update error:", error);
+    console.error("Supplier reply update error:", error);
     redirect(`/app/opportunities/${opportunityId}/responses/${responseId}?error=save`);
   }
 
@@ -708,7 +846,7 @@ export async function updateSupplierResponseAction(opportunityId: string, respon
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "supplier_response_updated",
-    activity_text: `Supplier response updated for ${nextRfq.supplier_name}`,
+    activity_text: `Supplier reply updated for ${nextRfq.supplier_name}`,
     metadata_json: { supplier_response_id: responseId, previous_supplier_name: rfq.supplier_name },
   });
 
@@ -735,7 +873,34 @@ export async function createCustomerQuoteAction(opportunityId: string, formData:
     redirect(`/app/opportunities/${opportunityId}?tab=quotes&error=validation`);
   }
 
-  const quoteNumber = await createQuoteNumber(opportunityId, workspace.id, workspace.quote_prefix || null);
+  const { data: rfqs } = await supabase
+    .from("supplier_rfqs")
+    .select("id")
+    .eq("opportunity_id", opportunityId);
+  const rfqIds = (rfqs ?? []).map((item) => item.id);
+  const { data: preferredResponse } = rfqIds.length
+    ? await supabase
+        .from("supplier_responses")
+        .select("id")
+        .in("supplier_rfq_id", rfqIds)
+        .eq("selected_for_quote", true)
+        .limit(1)
+        .maybeSingle()
+    : { data: null };
+
+  if (!preferredResponse) {
+    redirect(`/app/opportunities/${opportunityId}?tab=quotes&error=quote_basis`);
+  }
+
+  let quoteNumber: string;
+
+  try {
+    quoteNumber = await createQuoteNumber(supabase, workspace.id);
+  } catch (error) {
+    console.error("Customer quote number generation failed:", error);
+    redirect(`/app/opportunities/${opportunityId}?tab=quotes&error=save`);
+  }
+
   const sentAt = parsed.data.status === "sent" ? new Date().toISOString() : null;
 
   const { error } = await supabase.from("customer_quotes").insert({
@@ -756,7 +921,7 @@ export async function createCustomerQuoteAction(opportunityId: string, formData:
   });
 
   if (error) {
-    console.error("Customer quote create error:", error);
+    console.error("Customer pricing draft create error:", error);
     redirect(`/app/opportunities/${opportunityId}?tab=quotes&error=save`);
   }
 
@@ -767,8 +932,8 @@ export async function createCustomerQuoteAction(opportunityId: string, formData:
     activity_type: parsed.data.status === "sent" ? "quote_marked_sent" : "quote_created",
     activity_text:
       parsed.data.status === "sent"
-        ? `Customer quote ${quoteNumber} created and marked sent`
-        : `Customer quote ${quoteNumber} created`,
+        ? `Customer draft ${quoteNumber} created and marked sent`
+        : `Customer draft ${quoteNumber} created`,
     metadata_json: { quote_number: quoteNumber },
   });
 
@@ -818,7 +983,7 @@ export async function updateCustomerQuoteAction(opportunityId: string, quoteId: 
     .eq("opportunity_id", opportunityId);
 
   if (error) {
-    console.error("Customer quote update error:", error);
+    console.error("Customer pricing draft update error:", error);
     redirect(`/app/opportunities/${opportunityId}/quotes/${quoteId}?error=save`);
   }
 
@@ -827,7 +992,7 @@ export async function updateCustomerQuoteAction(opportunityId: string, quoteId: 
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "quote_updated",
-    activity_text: `Customer quote ${quote.quote_number} updated`,
+    activity_text: `Customer draft ${quote.quote_number} updated`,
     metadata_json: { quote_id: quoteId },
   });
 
@@ -858,7 +1023,7 @@ export async function createQuoteRevisionAction(opportunityId: string, quoteId: 
   });
 
   if (error) {
-    console.error("Customer quote revision error:", error);
+    console.error("Customer pricing revision error:", error);
     redirect(`/app/opportunities/${opportunityId}/quotes/${quoteId}?error=save`);
   }
 
@@ -867,7 +1032,7 @@ export async function createQuoteRevisionAction(opportunityId: string, quoteId: 
     opportunity_id: opportunityId,
     user_id: user.id,
     activity_type: "quote_revision_created",
-    activity_text: `Customer quote revision ${nextQuoteNumber} created`,
+    activity_text: `Customer draft revision ${nextQuoteNumber} created`,
     metadata_json: { source_quote_id: quoteId, quote_number: nextQuoteNumber },
   });
 
@@ -989,4 +1154,45 @@ export async function deleteOpportunityFileAction(opportunityId: string, fileId:
 
   redirect(`/app/opportunities/${opportunityId}?saved=file_deleted`);
 }
+
+export async function deleteOpportunityAction(opportunityId: string) {
+  const { workspace, supabase } = await requireEditableOpportunity(opportunityId);
+
+  const { data: files } = await supabase
+    .from("files")
+    .select("storage_path")
+    .eq("workspace_id", workspace.id)
+    .eq("opportunity_id", opportunityId);
+
+  const storagePaths = (files ?? [])
+    .map((file) => file.storage_path)
+    .filter((value): value is string => Boolean(value));
+
+  if (storagePaths.length) {
+    const { error: storageError } = await supabase.storage
+      .from("workspace-files")
+      .remove(storagePaths);
+
+    if (storageError) {
+      console.error("Opportunity storage cleanup error:", storageError);
+      redirect(`/app/opportunities/${opportunityId}?error=delete`);
+    }
+  }
+
+  const { error } = await supabase
+    .from("opportunities")
+    .delete()
+    .eq("id", opportunityId)
+    .eq("workspace_id", workspace.id);
+
+  if (error) {
+    console.error("Opportunity delete error:", error);
+    redirect(`/app/opportunities/${opportunityId}?error=delete`);
+  }
+
+  redirect("/app/opportunities");
+}
+
+
+
 

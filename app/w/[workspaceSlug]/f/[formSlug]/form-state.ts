@@ -8,6 +8,8 @@ export type PublicFormField = {
   help_text: string | null;
   options_json: unknown;
   conditional_logic_json: unknown;
+  step_key: string | null;
+  step_title: string | null;
 };
 
 export type PublicFormState = {
