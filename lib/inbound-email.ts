@@ -1,5 +1,7 @@
 import "server-only";
 
+import { createHash } from "node:crypto";
+
 import { createPublicEnquiryFromPayload, type PublicEnquiryPayload } from "@/lib/public-enquiry";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
@@ -84,6 +86,28 @@ function emptyExtractedEnquiry(): ExtractedEnquiry {
 
 function cleanText(value: string | undefined | null) {
   return (value || "").replace(/\r/g, "").trim();
+}
+
+function normalizeSubject(subject: string) {
+  return cleanText(subject).replace(/^(?:(?:re|fw|fwd)\s*:\s*)+/i, "").trim();
+}
+
+function normalizeFingerprintText(value: string) {
+  return cleanText(value).toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function buildInboundEmailFingerprint(options: {
+  bodyText: string;
+  fromEmail: string;
+  subject: string;
+}) {
+  const normalizedSource = [
+    normalizeFingerprintText(options.fromEmail),
+    normalizeFingerprintText(normalizeSubject(options.subject)),
+    normalizeFingerprintText(options.bodyText),
+  ].join("||");
+
+  return createHash("sha256").update(normalizedSource).digest("hex");
 }
 
 function stripHtml(html: string) {
@@ -181,31 +205,48 @@ async function getWorkspaceContext() {
   };
 }
 
-async function findExistingInboundEmailRequest(workspaceId: string, messageId: string, graphMessageId?: string) {
-  const supabase = createSupabaseAdminClient();
-  const { data: requestRows } = await supabase
-    .from("requests")
-    .select("id, raw_payload_json")
-    .eq("workspace_id", workspaceId)
-    .eq("source", "inbound_email")
-    .order("submitted_at", { ascending: false })
-    .limit(200);
+type StoredRequestRow = {
+  id: string;
+  raw_payload_json: Record<string, unknown> | null;
+};
 
-  const request = (requestRows ?? []).find((row) => {
-    const payload = (row.raw_payload_json ?? {}) as Record<string, unknown>;
-    const savedMessageId = String(payload.inbound_email_message_id ?? "").trim();
-    const savedGraphMessageId = String(payload.inbound_email_graph_message_id ?? "").trim();
-
-    return (
-      (savedMessageId && savedMessageId === messageId) ||
-      (graphMessageId && savedGraphMessageId && savedGraphMessageId === graphMessageId)
-    );
-  }) as { id: string } | undefined;
-
-  if (!request) {
-    return null;
+function extractStoredInboundEmailBody(payload: Record<string, unknown>) {
+  const explicitBody = cleanText(String(payload.inbound_email_body_text ?? ""));
+  if (explicitBody) {
+    return explicitBody;
   }
 
+  const extraNotes = cleanText(String(payload.extra_notes ?? ""));
+  const marker = "Inbound email:\n";
+  const markerIndex = extraNotes.lastIndexOf(marker);
+
+  if (markerIndex === -1) {
+    return "";
+  }
+
+  return cleanText(extraNotes.slice(markerIndex + marker.length));
+}
+
+function buildStoredInboundEmailFingerprint(payload: Record<string, unknown>) {
+  const savedFingerprint = cleanText(String(payload.inbound_email_fingerprint ?? ""));
+  if (savedFingerprint) {
+    return savedFingerprint;
+  }
+
+  const fromEmail = cleanText(String(payload.inbound_email_from_email ?? payload.email ?? ""));
+  if (!fromEmail) {
+    return "";
+  }
+
+  return buildInboundEmailFingerprint({
+    bodyText: extractStoredInboundEmailBody(payload),
+    fromEmail,
+    subject: cleanText(String(payload.inbound_email_subject ?? "")),
+  });
+}
+
+async function getExistingInboundEmailMatch(request: StoredRequestRow) {
+  const supabase = createSupabaseAdminClient();
   const { data: opportunity } = await supabase
     .from("opportunities")
     .select("id, ref_code, title")
@@ -218,6 +259,91 @@ async function findExistingInboundEmailRequest(workspaceId: string, messageId: s
     requestId: request.id,
     title: opportunity?.title ?? null,
   };
+}
+
+async function findRequestByPayloadValue(
+  workspaceId: string,
+  payload: Record<string, string>
+) {
+  const supabase = createSupabaseAdminClient();
+  const { data } = await supabase
+    .from("requests")
+    .select("id, raw_payload_json")
+    .eq("workspace_id", workspaceId)
+    .eq("source", "inbound_email")
+    .contains("raw_payload_json", payload)
+    .order("submitted_at", { ascending: false })
+    .limit(1)
+    .maybeSingle<StoredRequestRow>();
+
+  return data ?? null;
+}
+
+async function findExistingInboundEmailRequest(options: {
+  bodyText: string;
+  fromEmail: string;
+  graphMessageId?: string;
+  messageId: string;
+  subject: string;
+  workspaceId: string;
+}) {
+  const fingerprint = buildInboundEmailFingerprint({
+    bodyText: options.bodyText,
+    fromEmail: options.fromEmail,
+    subject: options.subject,
+  });
+
+  const requestByMessageId =
+    (options.messageId
+      ? await findRequestByPayloadValue(options.workspaceId, {
+          inbound_email_message_id: options.messageId,
+        })
+      : null) ??
+    (options.graphMessageId
+      ? await findRequestByPayloadValue(options.workspaceId, {
+          inbound_email_graph_message_id: options.graphMessageId,
+        })
+      : null) ??
+    (fingerprint
+      ? await findRequestByPayloadValue(options.workspaceId, {
+          inbound_email_fingerprint: fingerprint,
+        })
+      : null);
+
+  if (requestByMessageId) {
+    return getExistingInboundEmailMatch(requestByMessageId);
+  }
+
+  const supabase = createSupabaseAdminClient();
+  const { data: candidateRows } = await supabase
+    .from("requests")
+    .select("id, raw_payload_json")
+    .eq("workspace_id", options.workspaceId)
+    .eq("source", "inbound_email")
+    .contains("raw_payload_json", {
+      inbound_email_from_email: cleanText(options.fromEmail),
+    })
+    .order("submitted_at", { ascending: false })
+    .limit(100);
+
+  const existingRequest = (candidateRows ?? []).find((row) => {
+    const payload = (row.raw_payload_json ?? {}) as Record<string, unknown>;
+    const savedMessageId = cleanText(String(payload.inbound_email_message_id ?? ""));
+    const savedGraphMessageId = cleanText(String(payload.inbound_email_graph_message_id ?? ""));
+    const savedFingerprint = buildStoredInboundEmailFingerprint(payload);
+
+    return (
+      (savedMessageId && savedMessageId === options.messageId) ||
+      (options.graphMessageId && savedGraphMessageId === options.graphMessageId) ||
+      (savedFingerprint && savedFingerprint === fingerprint)
+    );
+  }) as StoredRequestRow | undefined;
+
+  if (!existingRequest) {
+    return null;
+  }
+
+  return getExistingInboundEmailMatch(existingRequest);
 }
 
 async function extractEmailEnquiryWithAi(options: {
@@ -409,6 +535,12 @@ function buildFallbackPayload(options: {
     general_description: cleanText(options.extracted.general_description),
     extra_notes: notes,
     inbound_email_graph_message_id: cleanText(options.graphMessageId || ""),
+    inbound_email_fingerprint: buildInboundEmailFingerprint({
+      bodyText: options.bodyText,
+      fromEmail: cleanText(options.from.email),
+      subject: trimmedSubject,
+    }),
+    inbound_email_body_text: cleanText(options.bodyText),
     inbound_email_message_id: options.messageId,
     inbound_email_received_at: options.receivedAt,
     inbound_email_from_name: senderName,
@@ -435,7 +567,15 @@ export async function createInboundEmailEnquiry(email: InboundEmailPayload): Pro
   const receivedAt = cleanText(email.receivedAt) || new Date().toISOString();
   const messageId = cleanText(email.messageId) || crypto.randomUUID();
   const graphMessageId = cleanText(email.graphMessageId);
-  const existing = await findExistingInboundEmailRequest(workspace.workspaceId, messageId, graphMessageId);
+  const bodyText = cleanText(email.bodyText) || stripHtml(cleanText(email.bodyHtml));
+  const existing = await findExistingInboundEmailRequest({
+    bodyText,
+    fromEmail: cleanText(email.from.email),
+    graphMessageId,
+    messageId,
+    subject,
+    workspaceId: workspace.workspaceId,
+  });
 
   if (existing) {
     return {
@@ -443,8 +583,6 @@ export async function createInboundEmailEnquiry(email: InboundEmailPayload): Pro
       status: "existing",
     };
   }
-
-  const bodyText = cleanText(email.bodyText) || stripHtml(cleanText(email.bodyHtml));
 
   const extracted = await extractEmailEnquiryWithAi({
     bodyText,
